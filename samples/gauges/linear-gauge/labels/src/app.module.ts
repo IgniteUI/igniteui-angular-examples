@@ -4,14 +4,13 @@ import { CommonModule } from "@angular/common";
 import { BrowserModule } from "@angular/platform-browser";
 import { BrowserAnimationsModule } from "@angular/platform-browser/animations";
 import { AppComponent } from "./app.component";
-import { IgxLinearGaugeModule } from "igniteui-angular-gauges";
 
+import { IgxLinearGaugeModule } from 'igniteui-angular-gauges';
 
 @NgModule({
   bootstrap: [AppComponent],
   declarations: [
-    AppComponent,
-
+    AppComponent
 ],
   imports: [
     BrowserModule,
