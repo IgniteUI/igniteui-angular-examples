@@ -1,7 +1,9 @@
-name: Build
+name: Build and Deploy
 
-# This workflow is meant to run on changes pushed to the vnext branch only.
-# If it runs on PRs, it will create PRs to the destination repos' vnext branches - we don't want that.
+# Builds the Angular data visualization samples browser (angular-demos-dv) and hands it to
+# IgniteUI/igniteui-actions, which deploys it to S3 behind CloudFront: vnext to staging, master to
+# production. A manual run ("Use workflow from") builds and deploys the branch it runs on; other
+# branches build but do not deploy.
 on:
   push:
     branches:
@@ -15,53 +17,105 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
+# One run per branch at a time, so a branch's pushes deploy in order.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build:
+  build-and-deploy:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    
+
     steps:
+      # The samples browser build reads the repository's folder name (browser/scripts/browser.js).
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: true
-          persist-credentials: true
+          persist-credentials: false
           path: igniteui-angular-examples
-      
+
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22.22.3'
-      
+
       - name: Install npm dependencies
         run: npm install
         working-directory: ./igniteui-angular-examples/browser
-      
-      - name: Apply very special configuration
-        shell: bash
-        run: |
-          echo "Current directory: $(pwd)"
-          sed -i 's/build --configuration production/build --configuration production --base-href=\/angular-demos-dv\//g' package.json
-        working-directory: ./igniteui-angular-examples/browser
-      
+
+      # The app lives under /angular-demos-dv/. npm adds the option to the end of the build
+      # script's "ng build", as the old base-href edit of package.json did.
       - name: Build project
+        env:
+          IS_VERBOSE: ${{ github.event.inputs.isVerbose }}
         run: |
-          if [ "${{ github.event.inputs.isVerbose }}" == "true" ]; then
-            npm run build --verbose
+          if [ "$IS_VERBOSE" = "true" ]; then
+            npm run build --verbose -- --base-href=/angular-demos-dv/
           else
-            npm run build
+            npm run build -- --base-href=/angular-demos-dv/
           fi
         working-directory: ./igniteui-angular-examples/browser
-      
-      - name: Copy web.config to dist
+
+      # No web.config: on S3 the routing (SPA fallback, root redirect) is a CloudFront Function.
+      # The deploy deletes from S3 whatever the build no longer has, so a broken build must not
+      # leave here. igniteui-actions checks it again before it uploads.
+      - name: Check the build produced the app
+        env:
+          SITE: dist/browser
         run: |
-          cp web.config dist/browser/
+          test -f "$SITE/index.html" || { echo "::error::$SITE/index.html is missing"; exit 1; }
+          grep -q '<base href="/angular-demos-dv/"' "$SITE/index.html" || {
+            echo "::error::$SITE/index.html is not built for /angular-demos-dv/"; exit 1; }
+          echo "$(find "$SITE" -type f | wc -l) files"
         working-directory: ./igniteui-angular-examples/browser
-      
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+
+      - name: Upload the site
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist
+          name: site-angular-demos-dv
           path: ./igniteui-angular-examples/browser/dist/browser
-          retention-days: 1
+          # igniteui-actions downloads it later, possibly after waiting for an earlier deploy.
+          retention-days: 7
+          if-no-files-found: error
+          include-hidden-files: true
+          # A re-run of this job finds the first attempt's artifact still on the run.
+          overwrite: true
+
+      # Only vnext (staging) and master (production) deploy. igniteui-actions checks this run
+      # again (repository, workflow, branch, commit) and decides the S3 folder from the app name.
+      - name: Get a token for igniteui-actions
+        if: github.ref == 'refs/heads/vnext' || github.ref == 'refs/heads/master'
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.IGNITEUI_GITHUB_APP_CLIENT_ID }}
+          private-key: ${{ secrets.IGNITEUI_GITHUB_APP_PRIVATE_KEY }}
+          owner: IgniteUI
+          repositories: igniteui-actions
+          # A dispatch needs only this; without it the token gets every permission the App has.
+          permission-contents: write
+
+      - name: Start the deploy in IgniteUI/igniteui-actions
+        if: github.ref == 'refs/heads/vnext' || github.ref == 'refs/heads/master'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          APP: angular-demos-dv
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            await github.rest.repos.createDispatchEvent({
+              owner: 'IgniteUI',
+              repo: 'igniteui-actions',
+              event_type: 'igniteui-samples-s3-cd',
+              client_payload: {
+                app: process.env.APP,
+                run_id: String(context.runId),
+                repository: context.repo.owner + '/' + context.repo.repo,
+                calling_branch: context.ref,
+                sha: context.sha,
+              },
+            });
